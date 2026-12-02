@@ -1,6 +1,6 @@
 # 🧾 SmartInvoice - Aplikasi Invoice Profesional & WhatsApp Gateway
 
-Aplikasi pembuatan, pengeditan, dan pemantauan invoice lengkap dengan fitur cetak/unduh PDF, **Kwitansi Resmi Lunas**, pengiriman otomatis berkas PDF ke customer via **WhatsApp Gateway (OpenWA & Fonnte)**, dukungan **Multi-Database (SQLite, Supabase, LocalStorage)**, serta integrasi Webhook pesanan toko online.
+Aplikasi pembuatan, pengeditan, dan pemantauan invoice lengkap dengan fitur cetak/unduh PDF, **Kwitansi Resmi Lunas**, pengiriman otomatis berkas PDF ke customer via **WhatsApp Gateway (OpenWA & Fonnte)**, dukungan **SQLite, Cloudflare D1, Supabase, dan Neon**, serta integrasi Webhook pesanan toko online.
 
 Didesain agar bisa berjalan di **Docker (Self-Hosted)** maupun **Cloudflare Workers (Cloud)**.
 
@@ -12,11 +12,12 @@ Didesain agar bisa berjalan di **Docker (Self-Hosted)** maupun **Cloudflare Work
 2. [Prasyarat Sistem](#-prasyarat-sistem)
 3. [Instalasi Mode Development (Lokal)](#-instalasi-mode-development-lokal)
 4. [Setup Supabase (Database & Storage)](#-setup-supabase-database--storage)
-5. [Deployment via Docker (Self-Hosted)](#-deployment-via-docker-self-hosted)
-6. [Deployment via Cloudflare Workers (Cloud)](#-deployment-via-cloudflare-workers-cloud)
-7. [Panduan Integrasi WhatsApp Gateway](#-panduan-integrasi-whatsapp-gateway)
-8. [Integrasi API Toko Online (Webhook)](#-integrasi-api-toko-online-webhook)
-9. [Lisensi](#-lisensi)
+5. [Setup Neon PostgreSQL](#setup-neon-postgresql)
+6. [Deployment via Docker (Self-Hosted)](#-deployment-via-docker-self-hosted)
+7. [Deployment via Cloudflare Workers (Cloud)](#-deployment-via-cloudflare-workers-cloud)
+8. [Panduan Integrasi WhatsApp Gateway](#-panduan-integrasi-whatsapp-gateway)
+9. [Integrasi API Toko Online (Webhook)](#-integrasi-api-toko-online-webhook)
+10. [Lisensi](#-lisensi)
 
 ---
 
@@ -32,9 +33,14 @@ Didesain agar bisa berjalan di **Docker (Self-Hosted)** maupun **Cloudflare Work
 - **Dual WhatsApp Gateway**:
   - **OpenWA (Self-Hosted)**: Kompatibel dengan API OpenWA REST (UUID session, API key, pengiriman PDF base64).
   - **Fonnte (Cloud)**: Cukup masukkan Device Token Fonnte.
-- **Penyimpanan Gambar**: Logo dan QRIS disimpan di Supabase Storage (Cloud) atau Local Disk (Docker).
-- **Hybrid & Fallback Storage**: Konfigurasi sensitif bisa dikunci via Environment Variables (`.env`). Jika database mati, data otomatis disimpan ke `localStorage` browser (Mode Anonim).
+- **Penyimpanan Gambar**: Storage mengikuti database aktif: R2 untuk D1, Neon Object Storage untuk Neon, Supabase Storage untuk Supabase, dan disk lokal untuk SQLite.
+- **Pilihan Database per Runtime**: Docker memakai SQLite secara default; Cloudflare Workers memakai D1; Supabase dan Neon tersedia sebagai database pihak ketiga.
+- **Penyimpanan Gambar Cloud**: Kredensial storage Neon dan Supabase dapat diatur dari panel; Workers tetap menggunakan binding R2 saat D1 aktif.
+- **Hybrid & Fallback Storage**: Konfigurasi sensitif bisa dikunci via Environment Variables (`.env`). Jika server tidak tersedia, aplikasi dapat memakai `localStorage` browser.
 - **Integrasi API Toko Online**: Endpoint Webhook untuk menerima pesanan dari WooCommerce, Shopify, atau custom store.
+- **Landing page & pelacakan pesanan**: Halaman publik di `/` menampilkan tautan toko, tombol cek pesanan, dan progres produksi yang dapat diatur manual dari dashboard.
+
+Landing page, login, dan dashboard berjalan di satu deployment: `/` untuk portal pelanggan, `/login` untuk admin, dan `/dashboard` untuk pengelolaan invoice serta tahap produksi. Pengaturan tautan dan alur dapat ditemukan di Pengaturan → Portal Publik; progres tiap invoice di menu Pesanan.
 
 ---
 
@@ -42,8 +48,9 @@ Didesain agar bisa berjalan di **Docker (Self-Hosted)** maupun **Cloudflare Work
 
 1. **Bun** versi 1.0+ (Sangat Direkomendasikan) atau **Node.js** versi 18+.
 2. (Opsional) Server **OpenWA** aktif atau akun **Fonnte**.
-3. (Opsional) Akun **Supabase** (untuk database cloud & storage).
-4. (Opsional) **Docker** & **Docker Compose** (untuk deployment self-hosted).
+3. (Opsional) Akun **Cloudflare** untuk Workers, D1, dan R2.
+4. (Opsional) Akun **Supabase** atau **Neon** untuk database PostgreSQL.
+5. (Opsional) **Docker** & **Docker Compose** (untuk deployment self-hosted).
 
 ---
 
@@ -172,29 +179,139 @@ docker compose up -d --build
 
 3. Aplikasi akan berjalan di http://localhost:3777 (atau sesuai port yang Anda atur di docker-compose.yml).
 
-4. Data SQLite dan file upload lokal akan tersimpan di folder ./data (di-mount sebagai volume).
+4. SQLite adalah database default sekaligus penyimpan konfigurasi database dan akun admin. Data invoice/profil usaha dapat memakai driver yang dipilih di Pengaturan → Database. Data dan kredensial database tersimpan di database default; file upload lokal ada di `./data` (di-mount sebagai volume).
+5. Untuk memakai Neon atau Supabase tanpa mengunci pilihan driver, siapkan skema provider, lalu masukkan kredensialnya di Pengaturan → Database. Mengganti driver tidak menyalin invoice maupun pengaturan bisnis secara otomatis.
 
-5. Setup Admin Pertama
+6. Setup Admin Pertama
    Saat pertama kali dibuka, aplikasi akan meminta Anda membuat Akun Admin (Username & Password). Simpan kredensial ini untuk login.
+
+### Setup Neon PostgreSQL
+
+Neon dapat digunakan dari Docker maupun Workers. Jalankan SQL dari [`migrations/neon/0001_init.sql`](./migrations/neon/0001_init.sql) dan [`migrations/neon/0002_production_stage.sql`](./migrations/neon/0002_production_stage.sql) di SQL Editor Neon sebelum memilih Neon di Pengaturan → Database. Migration kedua menambahkan kolom tahap produksi pada invoice. Jika `DATABASE_DRIVER`, kredensial provider, atau `SUPABASE_STORAGE_BUCKET` diatur lewat environment, pengaturan database akan dikunci oleh environment.
 
 ### ☁️ Deployment via Cloudflare Workers (Cloud)
 
-Aplikasi ini sudah dilengkapi \_worker.ts untuk berjalan di edge Cloudflare.
+Berikut langkah deploy dari repository ke Cloudflare Workers menggunakan D1 sebagai database default dan R2 untuk file gambar. Perintah `npx wrangler` juga dapat dijalankan dari Windows PowerShell.
 
-Pastikan Anda memiliki akun Cloudflare dan sudah login via Wrangler (npx wrangler login).
+#### 1. Persiapan
 
-Atur Environment Variables di Cloudflare Dashboard > Workers > Settings > Variables and Secrets. Wajib diisi:
+- Siapkan akun Cloudflare dan domain (domain khusus opsional; URL `workers.dev` cukup untuk mulai).
+- Install [Bun](https://bun.sh/) dan Node.js/npm.
+- Clone repository, checkout branch yang ingin dideploy, lalu install dependency:
 
-SUPABASE_URL
+  ```powershell
+  git clone https://github.com/AngkasaProject/SmartInvoice.git
+  cd SmartInvoice
+  git checkout preview
+  bun install
+  npx wrangler login
+  ```
 
-SUPABASE_ANON_KEY
+#### 2. Buat database D1 dan bucket R2
 
-Deploy:
+Jalankan sekali untuk membuat resource:
 
-bash
+```powershell
+npx wrangler d1 create smartinvoice
+npx wrangler r2 bucket create smartinvoice-assets
+```
+
+Perintah D1 menampilkan `database_id`. Buka `wrangler.toml` dan ganti nilai contoh `REPLACE_WITH_D1_DATABASE_ID` dengan ID tersebut. Pastikan nama bucket R2 sama dengan `smartinvoice-assets` di konfigurasi. Jika resource sudah ada, gunakan database ID dan nama bucket yang sudah ada, jangan membuat duplikat.
+
+Konfigurasi `[assets]` memakai fallback SPA agar URL langsung seperti `/print/<id>` memuat aplikasi, binding D1 `DB`, binding R2 `R2_BUCKET`, dan direktori migration sudah tersedia di `wrangler.toml`. D1 tetap menjadi registry konfigurasi dan penyimpan akun admin saat database aplikasi dialihkan. R2 hanya dipakai untuk gambar ketika D1 aktif; Neon dan Supabase memakai object storage masing-masing.
+
+#### 3. Terapkan skema D1
+
+Migration membuat tabel invoice, settings, users, sesi admin, dan registry konfigurasi:
+
+```powershell
+npx wrangler d1 migrations apply smartinvoice --remote
+```
+
+Pastikan perintah selesai tanpa error sebelum deploy. Untuk database yang telah menjalankan migration sebelumnya, perintah yang sama akan menerapkan migration baru, termasuk [`migrations/d1/0003_production_stage.sql`](./migrations/d1/0003_production_stage.sql) untuk tahap produksi.
+
+#### 4. Build dan deploy
+
+```powershell
+bun run lint
 bun run build
 npx wrangler deploy
-(Catatan: Di Cloudflare Workers, konfigurasi Database dan WhatsApp akan otomatis terkunci karena dibaca dari Environment Variables).
+```
+
+Wrangler akan menampilkan URL Worker, biasanya `https://smart-invoice.<subdomain>.workers.dev`. Buka URL itu untuk menyelesaikan setup admin pertama kali. Buat satu invoice percobaan dan unggah logo/QRIS untuk memastikan database dan storage berfungsi.
+
+#### 5. Secrets dan konfigurasi opsional
+
+D1 adalah default dan tetap menyimpan konfigurasi provider serta akun admin meskipun data aplikasi dialihkan ke Neon/Supabase. Agar driver dapat diganti melalui Pengaturan, jangan atur `DATABASE_DRIVER`, `NEON_DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, atau `SUPABASE_STORAGE_BUCKET`. Masukkan connection string/key provider di UI setelah deployment. Kredensial disimpan di D1 dan tidak dikirim kembali saat konfigurasi dibaca.
+
+Secret berikut opsional untuk integrasi WhatsApp:
+
+```powershell
+npx wrangler secret put WHATSAPP_PROVIDER
+npx wrangler secret put FONNTE_TOKEN
+```
+
+Isi nilai saat Wrangler meminta input. Atur hanya secret yang diperlukan. Untuk OpenWA, masukkan `openwa` sebagai nilai `WHATSAPP_PROVIDER`, lalu tambahkan secret `OPENWA_SERVER_URL`, `OPENWA_API_KEY`, dan `OPENWA_SESSION_ID`.
+
+Jika ingin mengunci database ke Neon melalui environment (tanpa pilihan driver di UI), ubah bagian `[vars]` pada `wrangler.toml` menjadi:
+
+```toml
+[vars]
+ENVIRONMENT = "production"
+DATABASE_DRIVER = "neon"
+```
+
+Kemudian simpan connection string sebagai secret:
+
+```powershell
+npx wrangler secret put NEON_DATABASE_URL
+```
+
+Sebelum deploy dengan Neon, jalankan [`migrations/neon/0001_init.sql`](./migrations/neon/0001_init.sql) melalui SQL Editor Neon. Untuk mengunci ke Supabase melalui environment, tambahkan `DATABASE_DRIVER = "supabase"` di `[vars]`, lalu simpan URL dan key:
+
+```powershell
+npx wrangler secret put SUPABASE_URL
+npx wrangler secret put SUPABASE_ANON_KEY
+```
+
+Jika driver dipilih lewat UI, D1 tetap menjadi registry konfigurasi dan penyimpan akun admin. Jalankan skema Neon di atas atau siapkan skema Supabase sebelum memilih provider.
+
+##### Object Storage dari panel
+
+Storage mengikuti database aplikasi yang aktif, dan konfigurasi disimpan di registry default (D1 pada Workers, SQLite pada Docker/Bun). Tidak perlu mengatur secret Environment Variable untuk berpindah provider dari Pengaturan → Database.
+
+- **Neon**: Buat bucket dan S3 access key di Neon Console pada branch yang dipakai. Masukkan connection string Neon serta endpoint S3, region, bucket, Access Key ID, dan Secret Access Key di panel. Access key perlu izin `storage:read` dan `storage:write`; bucket dapat tetap private karena file disajikan melalui aplikasi. Lihat [panduan Neon Object Storage](https://neon.com/docs/storage/get-started) dan [S3 compatibility](https://neon.com/docs/storage/s3-compatibility).
+- **Supabase**: Buat bucket di Storage, lalu isi Project URL, Anon Key, dan nama bucket di panel. Bucket dan kebijakannya harus mengizinkan operasi upload dan baca publik untuk file aplikasi.
+- **D1 / SQLite**: D1 menggunakan binding R2 `R2_BUCKET`; SQLite menyimpan file secara lokal. Jika D1 tidak dipakai, R2 tidak digunakan untuk upload gambar.
+
+Pilih provider, isi pengaturan storage-nya, gunakan tombol tes koneksi, lalu simpan pengaturan database. Neon/Supabase mensyaratkan tabel/schema aplikasi sudah disiapkan lebih dahulu.
+
+Sesudah mengubah binding, variable, atau secret, jalankan ulang `npx wrangler deploy`. `.env` dan `.env.example` dipakai untuk server Docker/Bun; Workers membaca binding dari `wrangler.toml` dan variable/secret dari konfigurasi Cloudflare. Endpoint pengaturan database hanya dapat diakses dengan sesi admin yang valid.
+
+#### 6. Perbarui deployment
+
+Setelah perubahan kode pada branch yang dipakai:
+
+```powershell
+git pull
+bun install
+bun run lint
+bun run build
+npx wrangler deploy
+```
+
+Jika ada migration D1 baru, terapkan terlebih dahulu dengan:
+
+```powershell
+npx wrangler d1 migrations apply smartinvoice --remote
+```
+
+Untuk memeriksa migration dan resource D1:
+
+```powershell
+npx wrangler d1 migrations list smartinvoice --remote
+npx wrangler d1 execute smartinvoice --remote --command "SELECT name FROM sqlite_master WHERE type='table'"
+```
 
 ### 📱 Panduan Integrasi WhatsApp Gateway
 
@@ -226,7 +343,9 @@ URL: http://domain-anda.com/api/orders/webhook
 
 Method: POST
 
-Headers: Authorization: Bearer <WEBHOOK_SECRET>
+Header `Authorization` wajib berisi Webhook Secret Key yang disimpan di Pengaturan API Toko. Secret kosong atau tidak cocok akan ditolak.
+
+Setiap `orderId` hanya membuat satu invoice; pengiriman ulang dengan ID yang sama memperbarui invoice tersebut. Alur produksi tetap diatur melalui Pengaturan → Portal Publik.
 
 Contoh Payload:
 

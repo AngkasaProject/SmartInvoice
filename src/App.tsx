@@ -4,11 +4,18 @@
  */
 
 import React, { useState, useEffect } from "react";
-import { Routes, Route, Navigate } from "react-router-dom";
-import { BusinessProfile, Invoice, OpenWaConfig } from "./types/invoice";
+import { Routes, Route, Navigate, useNavigate } from "react-router-dom";
+import {
+  BusinessProfile,
+  Invoice,
+  InvoiceBackup,
+  OpenWaConfig,
+} from "./types/invoice";
 import {
   defaultBusinessProfile,
   defaultOpenWaConfig,
+  defaultStoreApiConfig,
+  initialSampleInvoices,
 } from "./services/storage";
 import {
   deleteInvoiceRecord,
@@ -18,6 +25,10 @@ import {
   saveBusinessProfile,
   saveInvoiceRecord,
   saveOpenWaConfig,
+  saveStoreApiConfig,
+  fetchPortalConfig,
+  savePortalConfig,
+  updateProductionStage,
 } from "./services/dbAdapter";
 import { Navbar } from "./components/Navbar";
 import { DashboardView } from "./components/DashboardView";
@@ -30,6 +41,9 @@ import { PostSaveActionModal } from "./components/PostSaveActionModal";
 import { InvoicePrintable } from "./components/InvoicePrintable";
 import { AuthPage } from "./components/auth/AuthPage";
 import { PublicPrintPage } from "./pages/PublicPrintPage"; // <-- Import halaman baru
+import { PublicPortalPage } from "./pages/PublicPortalPage";
+import { OrdersView } from "./components/OrdersView";
+import { defaultPortalConfig, PortalConfig } from "./types/portal";
 import { Toaster, toast } from "sonner";
 
 // ==========================================
@@ -42,9 +56,11 @@ const MainApp = ({ onLogout }: { onLogout: () => void }) => {
   );
   const [openWaConfig, setOpenWaConfig] =
     useState<OpenWaConfig>(defaultOpenWaConfig);
+  const [portalConfig, setPortalConfig] =
+    useState<PortalConfig>(defaultPortalConfig);
 
   const [currentView, setCurrentView] = useState<
-    "dashboard" | "create" | "edit" | "history" | "settings"
+    "dashboard" | "create" | "edit" | "history" | "orders" | "settings"
   >("dashboard");
   const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
   const [detailInvoice, setDetailInvoice] = useState<Invoice | null>(null);
@@ -64,8 +80,21 @@ const MainApp = ({ onLogout }: { onLogout: () => void }) => {
 
   useEffect(() => {
     refreshInvoices();
-    fetchBusinessProfile().then((p) => setBusiness(p));
-    fetchOpenWaConfig().then((cfg) => setOpenWaConfig(cfg));
+    fetchBusinessProfile()
+      .then((profile) => setBusiness(profile))
+      .catch((err: Error) =>
+        toast.error(`Gagal memuat profil usaha: ${err.message}`),
+      );
+    fetchOpenWaConfig()
+      .then((config) => setOpenWaConfig(config))
+      .catch((err: Error) =>
+        toast.error(`Gagal memuat pengaturan WhatsApp: ${err.message}`),
+      );
+    fetchPortalConfig()
+      .then(setPortalConfig)
+      .catch((err: Error) =>
+        toast.error(`Gagal memuat pengaturan portal: ${err.message}`),
+      );
   }, []);
 
   const handleSaveInvoice = async (
@@ -179,34 +208,61 @@ const MainApp = ({ onLogout }: { onLogout: () => void }) => {
     await saveBusinessProfile(profile);
   };
 
+  const handleSavePortalConfig = async (updated: PortalConfig) => {
+    const saved = await savePortalConfig(updated);
+    setPortalConfig(saved);
+  };
+
+  const handleUpdateProductionStage = async (
+    invoice: Invoice,
+    stage: number,
+  ) => {
+    await updateProductionStage(invoice.id, stage);
+    setInvoices((current) =>
+      current.map((item) =>
+        item.id === invoice.id ? { ...item, productionStage: stage } : item,
+      ),
+    );
+    toast.success(`Tahap ${invoice.invoiceNumber} berhasil diperbarui.`);
+  };
+
   const handleSaveOpenWaConfig = async (config: OpenWaConfig) => {
     setOpenWaConfig(config);
     await saveOpenWaConfig(config);
   };
 
-  const handleImportData = async (data: {
-    invoices: Invoice[];
-    business: BusinessProfile;
-    config: OpenWaConfig;
-  }) => {
-    for (const inv of data.invoices) {
-      await saveInvoiceRecord(inv);
+  const handleRestoreData = async (data: InvoiceBackup) => {
+    const currentInvoices = await fetchAllInvoices();
+    const restoredInvoiceIds = new Set(data.invoices.map((invoice) => invoice.id));
+    for (const invoice of data.invoices) {
+      await saveInvoiceRecord(invoice);
     }
-    setBusiness(data.business);
+    for (const invoice of currentInvoices) {
+      if (!restoredInvoiceIds.has(invoice.id)) {
+        await deleteInvoiceRecord(invoice.id);
+      }
+    }
     await saveBusinessProfile(data.business);
-    if (data.config) {
-      setOpenWaConfig(data.config);
-      await saveOpenWaConfig(data.config);
-    }
+    await saveOpenWaConfig(data.config);
+    await saveStoreApiConfig(data.storeConfig || defaultStoreApiConfig);
+    const restoredPortal = await savePortalConfig(
+      data.portalConfig || defaultPortalConfig,
+    );
+
+    setBusiness(data.business);
+    setOpenWaConfig(data.config);
+    setPortalConfig(restoredPortal);
     await refreshInvoices();
   };
 
   const handleResetData = async () => {
-    setBusiness(defaultBusinessProfile);
-    await saveBusinessProfile(defaultBusinessProfile);
-    setOpenWaConfig(defaultOpenWaConfig);
-    await saveOpenWaConfig(defaultOpenWaConfig);
-    await refreshInvoices();
+    await handleRestoreData({
+      business: defaultBusinessProfile,
+      config: defaultOpenWaConfig,
+      storeConfig: defaultStoreApiConfig,
+      portalConfig: defaultPortalConfig,
+      invoices: initialSampleInvoices,
+    });
   };
 
   const activePrintInvoice =
@@ -272,6 +328,14 @@ const MainApp = ({ onLogout }: { onLogout: () => void }) => {
           />
         )}
 
+        {currentView === "orders" && (
+          <OrdersView
+            invoices={invoices}
+            portal={portalConfig}
+            onUpdateStage={handleUpdateProductionStage}
+          />
+        )}
+
         {currentView === "settings" && (
           <SettingsView
             business={business}
@@ -279,9 +343,11 @@ const MainApp = ({ onLogout }: { onLogout: () => void }) => {
             invoices={invoices}
             onSaveBusiness={handleSaveBusinessProfile}
             onSaveConfig={handleSaveOpenWaConfig}
-            onImportData={handleImportData}
+            onRestoreData={handleRestoreData}
             onResetData={handleResetData}
             onRefreshData={refreshInvoices}
+            portalConfig={portalConfig}
+            onSavePortalConfig={handleSavePortalConfig}
           />
         )}
       </main>
@@ -360,13 +426,56 @@ const MainApp = ({ onLogout }: { onLogout: () => void }) => {
   );
 };
 
+const LoginRoute: React.FC<{ onLoginSuccess: () => void }> = ({
+  onLoginSuccess,
+}) => {
+  const navigate = useNavigate();
+  return (
+    <AuthPage
+      onLoginSuccess={() => {
+        onLoginSuccess();
+        navigate("/dashboard", { replace: true });
+      }}
+    />
+  );
+};
+
 // ==========================================
 // APP UTAMA (ROUTING)
 // ==========================================
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
-    return Boolean(localStorage.getItem("smartinvoice_auth"));
+    return Boolean(
+      localStorage.getItem("smartinvoice_auth")?.startsWith("local_"),
+    );
   });
+  const [isAuthLoading, setIsAuthLoading] = useState<boolean>(() => {
+    const token = localStorage.getItem("smartinvoice_auth");
+    return Boolean(token && !token.startsWith("local_"));
+  });
+
+  useEffect(() => {
+    const token = localStorage.getItem("smartinvoice_auth");
+    if (!token || token.startsWith("local_")) return;
+
+    fetch("/api/auth/session", {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          localStorage.removeItem("smartinvoice_auth");
+          setIsAuthenticated(false);
+          return;
+        }
+        setIsAuthenticated(true);
+      })
+      .catch(() => {
+        localStorage.removeItem("smartinvoice_auth");
+        setIsAuthenticated(false);
+      })
+      .finally(() => setIsAuthLoading(false));
+  }, []);
 
   const handleLogout = () => {
     localStorage.removeItem("smartinvoice_auth");
@@ -378,20 +487,37 @@ export default function App() {
     <>
       <Toaster richColors position="top-right" closeButton expand={false} />
       <Routes>
-        {/* RUTE PUBLIK (Tanpa Login) */}
+        <Route path="/" element={<PublicPortalPage />} />
         <Route path="/print/:id" element={<PublicPrintPage />} />
-
-        {/* RUTE UTAMA (Dengan Login) */}
         <Route
-          path="/*"
+          path="/login"
           element={
-            isAuthenticated ? (
-              <MainApp onLogout={handleLogout} />
+            isAuthLoading ? (
+              <div className="min-h-screen flex items-center justify-center bg-slate-50 text-sm text-slate-500">
+                Memeriksa sesi...
+              </div>
+            ) : isAuthenticated ? (
+              <Navigate to="/dashboard" replace />
             ) : (
-              <AuthPage onLoginSuccess={() => setIsAuthenticated(true)} />
+              <LoginRoute onLoginSuccess={() => setIsAuthenticated(true)} />
             )
           }
         />
+        <Route
+          path="/dashboard/*"
+          element={
+            isAuthLoading ? (
+              <div className="min-h-screen flex items-center justify-center bg-slate-50 text-sm text-slate-500">
+                Memeriksa sesi...
+              </div>
+            ) : isAuthenticated ? (
+              <MainApp onLogout={handleLogout} />
+            ) : (
+              <Navigate to="/login" replace />
+            )
+          }
+        />
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </>
   );

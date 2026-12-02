@@ -5,12 +5,14 @@ import {
   Server,
   Database,
   Download,
+  Link2,
 } from "lucide-react";
 import {
   BusinessProfile,
   Invoice,
   WhatsAppConfig,
   StoreApiConfig,
+  InvoiceBackup,
 } from "../types/invoice";
 import { fetchStoreApiConfig, saveStoreApiConfig } from "../services/dbAdapter";
 
@@ -20,6 +22,9 @@ import { StoreSettings } from "./settings/StoreSettings";
 import { WhatsAppSettings } from "./settings/WhatsAppSettings";
 import { DatabaseSettings } from "./settings/DatabaseSettings";
 import { BackupSettings } from "./settings/BackupSettings";
+import { PortalSettings } from "./settings/PortalSettings";
+import { defaultStoreApiConfig } from "../services/storage";
+import { PortalConfig } from "../types/portal";
 
 interface SettingsViewProps {
   business: BusinessProfile;
@@ -27,14 +32,16 @@ interface SettingsViewProps {
   invoices: Invoice[];
   onSaveBusiness: (updated: BusinessProfile) => void;
   onSaveConfig: (updated: WhatsAppConfig) => void;
-  onImportData: (data: any) => void;
+  onRestoreData: (data: InvoiceBackup) => Promise<void>;
   onResetData: () => void;
   onRefreshData?: () => void;
+  portalConfig: PortalConfig;
+  onSavePortalConfig: (updated: PortalConfig) => Promise<void>;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = (props) => {
   const [activeTab, setActiveTab] = useState<
-    "business" | "store" | "whatsapp" | "database" | "data"
+    "business" | "portal" | "store" | "whatsapp" | "database" | "data"
   >("business");
   const [storeConfig, setStoreConfig] = useState<StoreApiConfig | null>(null);
 
@@ -59,6 +66,12 @@ export const SettingsView: React.FC<SettingsViewProps> = (props) => {
             <Building2 className="w-4 h-4" /> Profil Usaha
           </button>
           <button
+            onClick={() => setActiveTab("portal")}
+            className={`flex items-center gap-2 py-2 px-3 text-xs font-bold rounded-xl transition ${activeTab === "portal" ? "bg-orange-500 text-white" : "text-slate-600 hover:bg-slate-100"}`}
+          >
+            <Link2 className="w-4 h-4" /> Portal Publik
+          </button>
+          <button
             onClick={() => setActiveTab("store")}
             className={`flex items-center gap-2 py-2 px-3 text-xs font-bold rounded-xl transition ${activeTab === "store" ? "bg-purple-600 text-white" : "text-slate-600 hover:bg-slate-100"}`}
           >
@@ -80,7 +93,7 @@ export const SettingsView: React.FC<SettingsViewProps> = (props) => {
             onClick={() => setActiveTab("data")}
             className={`flex items-center gap-2 py-2 px-3 text-xs font-bold rounded-xl transition ${activeTab === "data" ? "bg-slate-800 text-white" : "text-slate-600 hover:bg-slate-100"}`}
           >
-            <Download className="w-4 h-4" /> Backup Data
+            <Download className="w-4 h-4" /> Backup & Restore
           </button>
         </div>
       </div>
@@ -90,6 +103,13 @@ export const SettingsView: React.FC<SettingsViewProps> = (props) => {
         <BusinessSettings
           business={props.business}
           onSaveBusiness={props.onSaveBusiness}
+        />
+      )}
+
+      {activeTab === "portal" && (
+        <PortalSettings
+          config={props.portalConfig}
+          onSave={props.onSavePortalConfig}
         />
       )}
 
@@ -117,7 +137,11 @@ export const SettingsView: React.FC<SettingsViewProps> = (props) => {
           business={props.business}
           config={props.config}
           storeConfig={storeConfig}
-          onImportData={props.onImportData}
+          portalConfig={props.portalConfig}
+          onRestoreData={async (data) => {
+            await props.onRestoreData(data);
+            setStoreConfig(data.storeConfig || defaultStoreApiConfig);
+          }}
           onResetData={props.onResetData}
         />
       )}

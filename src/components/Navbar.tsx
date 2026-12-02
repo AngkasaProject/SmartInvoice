@@ -1,5 +1,6 @@
-import React from "react";
+import React, { useState } from "react";
 import { BusinessProfile } from "../types/invoice";
+import { ConfirmDialog } from "./ConfirmDialog";
 import {
   LayoutDashboard,
   FilePlus,
@@ -8,11 +9,12 @@ import {
   Store,
   Plus,
   LogOut,
+  Factory,
 } from "lucide-react";
 
 interface NavbarProps {
-  currentView: "dashboard" | "create" | "edit" | "history" | "settings";
-  onChangeView: (view: "dashboard" | "create" | "history" | "settings") => void;
+  currentView: "dashboard" | "create" | "edit" | "history" | "orders" | "settings";
+  onChangeView: (view: "dashboard" | "create" | "history" | "orders" | "settings") => void;
   business: BusinessProfile;
   onLogout?: () => void;
 }
@@ -23,6 +25,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   business,
   onLogout,
 }) => {
+  const [isLogoutDialogOpen, setIsLogoutDialogOpen] = useState(false);
+
   return (
     <>
       {/* Top Header */}
@@ -99,6 +103,18 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
 
               <button
+                onClick={() => onChangeView("orders")}
+                className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition ${
+                  currentView === "orders"
+                    ? "bg-indigo-50 text-indigo-700 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
+                }`}
+              >
+                <Factory className="w-4 h-4" />
+                <span>Pesanan</span>
+              </button>
+
+              <button
                 onClick={() => onChangeView("settings")}
                 className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition ${
                   currentView === "settings"
@@ -125,11 +141,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               {/* TOMBOL LOGOUT */}
               {onLogout && (
                 <button
-                  onClick={() => {
-                    if (window.confirm("Apakah Anda yakin ingin logout?")) {
-                      onLogout();
-                    }
-                  }}
+                  onClick={() => setIsLogoutDialogOpen(true)}
                   className="p-2 text-rose-600 bg-rose-50 hover:bg-rose-100 rounded-xl transition"
                   title="Logout"
                 >
@@ -180,6 +192,18 @@ export const Navbar: React.FC<NavbarProps> = ({
         </button>
 
         <button
+          onClick={() => onChangeView("orders")}
+          className={`flex flex-col items-center justify-center py-1 px-3 rounded-xl transition ${
+            currentView === "orders"
+              ? "text-indigo-600 font-bold"
+              : "text-slate-500 hover:text-slate-900"
+          }`}
+        >
+          <Factory className="w-5 h-5 mb-0.5" />
+          <span className="text-[10px]">Pesanan</span>
+        </button>
+
+        <button
           onClick={() => onChangeView("settings")}
           className={`flex flex-col items-center justify-center py-1 px-3 rounded-xl transition ${
             currentView === "settings"
@@ -191,6 +215,18 @@ export const Navbar: React.FC<NavbarProps> = ({
           <span className="text-[10px]">Setting</span>
         </button>
       </div>
+      <ConfirmDialog
+        isOpen={isLogoutDialogOpen}
+        title="Keluar dari akun?"
+        message="Anda perlu masuk kembali untuk mengakses data dan pengaturan aplikasi."
+        confirmLabel="Keluar"
+        variant="primary"
+        onCancel={() => setIsLogoutDialogOpen(false)}
+        onConfirm={() => {
+          setIsLogoutDialogOpen(false);
+          onLogout?.();
+        }}
+      />
     </>
   );
 };

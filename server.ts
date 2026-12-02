@@ -3,7 +3,6 @@ import { createServer as createViteServer } from "vite";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
-import { createClient } from "@supabase/supabase-js";
 import {
   testConnection,
   migrateDataBetweenDrivers,
@@ -16,14 +15,36 @@ import {
   createAdminUser,
   getAdminUser,
   getInvoiceById,
+  updateInvoiceProductionStage,
+  createAuthSession,
+  isAuthSessionValid,
+  copyAdminUserToDefault,
 } from "./server/db.ts";
 
 import {
   getDatabaseConfig,
+  getPublicDatabaseConfig,
+  isDatabaseEnvLocked,
   saveDatabaseConfig,
   getWhatsAppEnvConfig,
 } from "./server/config.ts";
-import { uploadImage } from "./server/storage.ts";
+import {
+  deleteStoredFile,
+  getStoredImage,
+  testStorageConnection,
+  uploadImage,
+} from "./server/storage.ts";
+import { hashPassword, verifyPassword } from "./src/utils/password.ts";
+import {
+  defaultBusinessProfile,
+  defaultStoreApiConfig,
+} from "./src/services/storage.ts";
+import {
+  defaultPortalConfig,
+  normalizePortalConfig,
+  remapProductionStage,
+} from "./src/types/portal.ts";
+import type { StoreApiConfig } from "./src/types/invoice.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -58,11 +79,14 @@ async function startServer() {
       // dan driver "sqlite" berarti file data/smartinvoice.db (lihat server/db.ts).
       const config = getDatabaseConfig();
       const activeDriver = config?.activeDriver || "sqlite";
+      if (activeDriver === "d1") {
+        throw new Error("Cloudflare D1 hanya tersedia pada runtime Workers.");
+      }
 
       const isDbActive =
         activeDriver === "sqlite" ||
         activeDriver === "supabase" ||
-        activeDriver === "mariadb";
+        activeDriver === "neon";
 
       // Anonim hanya jika driver benar-benar tidak valid.
       const isAnonymous = !isDbActive;
@@ -87,11 +111,7 @@ async function startServer() {
           .json({ success: false, message: "Admin sudah ada." });
       }
 
-      // Hash password (Bun native)
-      const passwordHash = await Bun.password.hash(password, {
-        algorithm: "bcrypt",
-        cost: 10,
-      });
+      const passwordHash = await hashPassword(password);
 
       const newUser = {
         id: `user_${Date.now()}`,
@@ -119,7 +139,7 @@ async function startServer() {
           .json({ success: false, message: "User tidak ditemukan." });
       }
 
-      const isMatch = await Bun.password.verify(password, user.password_hash);
+      const isMatch = await verifyPassword(password, user.password_hash);
 
       if (!isMatch) {
         return res
@@ -127,13 +147,28 @@ async function startServer() {
           .json({ success: false, message: "Password salah." });
       }
 
+      await copyAdminUserToDefault(user);
       res.json({
         success: true,
-        token: `auth_${Date.now()}`,
+        token: await createAuthSession(),
         user: { username: user.username },
       });
     } catch (err: any) {
       console.error("Login Error:", err);
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get("/api/auth/session", async (req, res) => {
+    try {
+      const token = req.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
+      if (!token || !(await isAuthSessionValid(token))) {
+        return res
+          .status(401)
+          .json({ success: false, message: "Sesi admin tidak valid atau telah kedaluwarsa." });
+      }
+      res.json({ success: true });
+    } catch (err: any) {
       res.status(500).json({ success: false, message: err.message });
     }
   });
@@ -168,45 +203,42 @@ async function startServer() {
     }
   });
 
+  app.get(/^\/api\/storage\/neon\/(.+)$/, async (req, res) => {
+    try {
+      const key = decodeURIComponent(req.params[0]);
+      if (!key.startsWith("public/") || key.includes("..")) {
+        return res.status(400).json({ success: false, message: "Path file tidak valid." });
+      }
+      const object = await getStoredImage("neon", key);
+      if (!object) return res.status(404).end();
+      res.setHeader("Content-Type", object.contentType);
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.send(Buffer.from(object.body));
+    } catch (err: any) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
   app.post("/api/delete-file", async (req, res) => {
     try {
       const { fileUrl } = req.body;
       if (!fileUrl) return res.json({ success: true });
+      await deleteStoredFile(fileUrl);
+      return res.json({ success: true, message: "File dihapus" });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
 
-      if (fileUrl.startsWith("/uploads/")) {
-        const filename = fileUrl.replace("/uploads/", "");
-        const filePath = path.join(UPLOADS_DIR, filename);
-        if (fs.existsSync(filePath)) {
-          fs.unlinkSync(filePath);
-          return res.json({ success: true, message: "File lokal dihapus" });
-        }
-      }
-
-      if (fileUrl.includes("supabase.co")) {
-        const config = getDatabaseConfig();
-        if (config.supabase.url && config.supabase.anonKey) {
-          const supabase = createClient(
-            config.supabase.url,
-            config.supabase.anonKey,
-          );
-          const match = fileUrl.match(/\/([^/]+\/[^/]+)$/);
-          const filePathInBucket = match ? match[1] : "";
-
-          if (filePathInBucket) {
-            const bucketName =
-              process.env.SUPABASE_STORAGE_BUCKET || "smartinvoice-assets";
-            const { error } = await supabase.storage
-              .from(bucketName)
-              .remove([filePathInBucket]);
-            if (error) throw error;
-            return res.json({
-              success: true,
-              message: "File Supabase dihapus",
-            });
-          }
-        }
-      }
-      return res.json({ success: true });
+  app.post("/api/storage/test", async (req, res) => {
+    try {
+      if (!(await requireDatabaseSettingsSession(req, res))) return;
+      const result = await testStorageConnection(
+        req.body.provider,
+        req.body.credentials,
+      );
+      return res.status(result.success ? 200 : 400).json(result);
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err.message });
     }
@@ -215,22 +247,42 @@ async function startServer() {
   // ==========================================
   // DATABASE CONFIG ENDPOINTS
   // ==========================================
-  app.get("/api/db/config", (req, res) => {
+  const requireDatabaseSettingsSession = async (
+    req: express.Request,
+    res: express.Response,
+  ): Promise<boolean> => {
+    const token = req.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
+    if (token && (await isAuthSessionValid(token))) return true;
+    res.status(401).json({
+      success: false,
+      message: "Sesi admin tidak valid atau telah kedaluwarsa. Silakan login kembali.",
+    });
+    return false;
+  };
+
+  app.get("/api/db/config", async (req, res) => {
     try {
+      if (!(await requireDatabaseSettingsSession(req, res))) return;
       const config = getDatabaseConfig();
-      const isEnvLocked = Boolean(process.env.SUPABASE_URL);
-      res.json({ success: true, config, isEnvLocked });
+      res.json({
+        success: true,
+        config: getPublicDatabaseConfig(config),
+        isEnvLocked: isDatabaseEnvLocked(),
+        canMigrate: true,
+        isWorkersRuntime: false,
+      });
     } catch (err: any) {
       res.status(500).json({ success: false, message: err.message });
     }
   });
 
-  app.post("/api/db/config", (req, res) => {
+  app.post("/api/db/config", async (req, res) => {
     try {
+      if (!(await requireDatabaseSettingsSession(req, res))) return;
       const updated = saveDatabaseConfig(req.body);
       res.json({
         success: true,
-        config: updated,
+        config: getPublicDatabaseConfig(updated),
         message: "Konfigurasi disimpan",
       });
     } catch (err: any) {
@@ -240,6 +292,7 @@ async function startServer() {
 
   app.post("/api/db/test", async (req, res) => {
     try {
+      if (!(await requireDatabaseSettingsSession(req, res))) return;
       const { driver, credentials } = req.body;
       const result = await testConnection(driver, credentials);
       res.json(result);
@@ -250,6 +303,7 @@ async function startServer() {
 
   app.post("/api/db/migrate", async (req, res) => {
     try {
+      if (!(await requireDatabaseSettingsSession(req, res))) return;
       const { fromDriver, toDriver } = req.body;
       const result = await migrateDataBetweenDrivers(fromDriver, toDriver);
       res.json(result);
@@ -270,9 +324,168 @@ async function startServer() {
           .json({ success: false, message: "Invoice tidak ditemukan." });
       }
 
-      const business = await getSetting("business_profile", null);
+      const business =
+        (await getSetting("business_profile", null)) ?? defaultBusinessProfile;
 
       res.json({ success: true, invoice, business });
+    } catch (err: any) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get("/api/portal/config", async (_req, res) => {
+    try {
+      const business =
+        (await getSetting("business_profile", null)) ?? defaultBusinessProfile;
+      const portal = normalizePortalConfig(
+        await getSetting("portal_config", defaultPortalConfig),
+      );
+      res.json({
+        success: true,
+        portal,
+        business: {
+          businessName: business.businessName,
+          tagline: business.tagline,
+          logoUrl: business.logoUrl,
+        },
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post("/api/portal/config", async (req, res) => {
+    try {
+      if (!(await requireDatabaseSettingsSession(req, res))) return;
+      const previousPortal = normalizePortalConfig(
+        await getSetting("portal_config", defaultPortalConfig),
+      );
+      const portal = normalizePortalConfig(req.body);
+      if (JSON.stringify(previousPortal.workflowStages) !== JSON.stringify(portal.workflowStages)) {
+        const invoices = await getAllInvoices();
+        for (const invoice of invoices) {
+          const previousStage = Number(invoice.productionStage) || 0;
+          const nextStage = remapProductionStage(
+            previousStage,
+            previousPortal.workflowStages,
+            portal.workflowStages,
+          );
+          if (nextStage !== previousStage) {
+            await updateInvoiceProductionStage(invoice.id, nextStage);
+          }
+        }
+      }
+      await saveSetting("portal_config", portal);
+      res.json({ success: true, portal });
+    } catch (err: any) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post("/api/public/orders/lookup", async (req, res) => {
+    try {
+      const lookup = String(req.body.lookup || "").trim();
+      const invoiceNumbers = Array.isArray(req.body.invoiceNumbers)
+        ? req.body.invoiceNumbers
+        : [];
+      const batchLookup = invoiceNumbers.length > 0;
+      if (
+        batchLookup
+          ? invoiceNumbers.length > 100 ||
+            invoiceNumbers.some((invoiceNumber: unknown) =>
+              typeof invoiceNumber !== "string" ||
+              invoiceNumber.trim().length < 3 ||
+              invoiceNumber.trim().length > 100
+            )
+          : lookup.length < 3 || lookup.length > 100
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Masukkan nomor pesanan atau WhatsApp yang valid.",
+        });
+      }
+
+      const invoices = await getAllInvoices();
+      const normalizedLookup = lookup.toLocaleLowerCase();
+      const requestedInvoiceNumbers = new Set(
+        invoiceNumbers.map((invoiceNumber: string) => invoiceNumber.trim().toLocaleLowerCase()),
+      );
+      const digits = lookup.replace(/\D/g, "");
+      const normalizePhone = (phone: string) => {
+        const value = phone.replace(/\D/g, "");
+        return value.startsWith("0") ? `62${value.slice(1)}` : value;
+      };
+      const byInvoiceNumber = invoices.filter((invoice) =>
+        batchLookup
+          ? requestedInvoiceNumbers.has(invoice.invoiceNumber?.toLocaleLowerCase())
+          : invoice.invoiceNumber?.toLocaleLowerCase() === normalizedLookup,
+      );
+      const byPhone = !batchLookup && digits.length >= 8
+          ? invoices.filter(
+              (invoice) =>
+                normalizePhone(invoice.client?.phone || "") ===
+                normalizePhone(lookup),
+            )
+          : [];
+      const matches = [...new Map(
+        [...byInvoiceNumber, ...byPhone]
+          .sort((a, b) =>
+            String(b.createdAt || "").localeCompare(String(a.createdAt || "")),
+          )
+          .map((invoice) => [invoice.id, invoice]),
+      ).values()].slice(0, batchLookup ? 100 : 10);
+      if (matches.length === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Pesanan tidak ditemukan.",
+        });
+      }
+
+      const portal = normalizePortalConfig(
+        await getSetting("portal_config", defaultPortalConfig),
+      );
+      res.json({
+        success: true,
+        orders: matches.map((invoice) => ({
+          invoiceNumber: invoice.invoiceNumber,
+          currentStage: Math.min(
+            Math.max(0, Number(invoice.productionStage) || 0),
+            portal.workflowStages.length,
+          ),
+          workflowStages: portal.workflowStages,
+        })),
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.patch("/api/portal/orders/:id/stage", async (req, res) => {
+    try {
+      if (!(await requireDatabaseSettingsSession(req, res))) return;
+      const stage = Number(req.body.stage);
+      const portal = normalizePortalConfig(
+        await getSetting("portal_config", defaultPortalConfig),
+      );
+      if (
+        !Number.isInteger(stage) ||
+        stage < 0 ||
+        stage > portal.workflowStages.length
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Tahap produksi tidak valid.",
+        });
+      }
+      const invoice = await getInvoiceById(req.params.id);
+      if (!invoice) {
+        return res.status(404).json({
+          success: false,
+          message: "Invoice tidak ditemukan.",
+        });
+      }
+      await updateInvoiceProductionStage(invoice.id, stage);
+      res.json({ success: true, productionStage: stage });
     } catch (err: any) {
       res.status(500).json({ success: false, message: err.message });
     }
@@ -310,6 +523,7 @@ async function startServer() {
   // ==========================================
   app.get("/api/settings/:key", async (req, res) => {
     try {
+      if (!(await requireDatabaseSettingsSession(req, res))) return;
       const key = req.params.key;
       if (key === "openwa_config") {
         const envWa = getWhatsAppEnvConfig();
@@ -325,6 +539,7 @@ async function startServer() {
 
   app.post("/api/settings/:key", async (req, res) => {
     try {
+      if (!(await requireDatabaseSettingsSession(req, res))) return;
       const key = req.params.key;
       if (key === "openwa_config" && getWhatsAppEnvConfig()) {
         return res
@@ -645,6 +860,20 @@ async function startServer() {
     res: express.Response,
   ) => {
     try {
+      const storeConfig = (await getSetting(
+        "store_api_config",
+        defaultStoreApiConfig,
+      )) as StoreApiConfig;
+      const suppliedToken = req.get("authorization")?.replace(/^Bearer\s+/i, "") || "";
+      const expectedToken = storeConfig.webhookSecret || "";
+      let tokenDifference = suppliedToken.length ^ expectedToken.length;
+      for (let index = 0; index < Math.max(suppliedToken.length, expectedToken.length); index += 1) {
+        tokenDifference |= (suppliedToken.charCodeAt(index) || 0) ^
+          (expectedToken.charCodeAt(index) || 0);
+      }
+      if (!expectedToken || tokenDifference !== 0) {
+        return res.status(401).json({ success: false, message: "Token webhook tidak valid." });
+      }
       const {
         orderId,
         customer,
@@ -652,10 +881,13 @@ async function startServer() {
         discount = 0,
         shippingFee = 0,
         taxRate = 0,
+        amountPaid = 0,
         notes = "",
         status = "unpaid",
       } = req.body;
 
+      if (typeof orderId !== "string" || !orderId.trim() || orderId.length > 100)
+        return res.status(400).json({ success: false, message: "Nomor pesanan tidak valid." });
       if (!customer || !customer.name || !customer.phone)
         return res
           .status(400)
@@ -667,17 +899,18 @@ async function startServer() {
       const dueDateObj = new Date();
       dueDateObj.setDate(dueDateObj.getDate() + 7);
       const dueDate = dueDateObj.toISOString().split("T")[0];
-      const cleanOrderId = (orderId || `${Date.now()}`).replace(
-        /[^a-zA-Z0-9-]/g,
-        "",
-      );
+      const cleanOrderId = orderId.replace(/[^a-zA-Z0-9-]/g, "");
+      if (!cleanOrderId)
+        return res.status(400).json({ success: false, message: "Nomor pesanan tidak valid." });
       const invoiceNumber = `INV-STORE-${cleanOrderId}`;
+      const invoiceId = `inv_store_${cleanOrderId}`;
+      const existingInvoice = await getInvoiceById(invoiceId);
 
       const formattedItems = items.map((item: any, idx: number) => {
         const qty = parseFloat(item.quantity) || 1;
         const price = parseFloat(item.unitPrice || item.price) || 0;
         return {
-          id: `item_store_${Date.now()}_${idx}`,
+          id: `item_store_${cleanOrderId}_${idx}`,
           name: item.name || "Barang",
           description: item.description || "",
           quantity: qty,
@@ -698,12 +931,14 @@ async function startServer() {
       const taxable = Math.max(0, subtotal - discountVal);
       const taxAmount = (taxable * taxRateVal) / 100;
       const total = Math.max(0, taxable + taxAmount + shipVal);
+      const paidAmount = Math.min(total, Math.max(0, Number(amountPaid) || 0));
+      const now = new Date().toISOString();
 
       const newInvoice = {
-        id: `inv_store_${Date.now()}`,
+        id: invoiceId,
         invoiceNumber,
-        issueDate: today,
-        dueDate,
+        issueDate: existingInvoice?.issueDate || today,
+        dueDate: existingInvoice?.dueDate || dueDate,
         status: (status === "paid" ? "paid" : "unpaid") as any,
         client: {
           name: customer.name,
@@ -722,13 +957,16 @@ async function startServer() {
         taxAmount,
         shippingFee: shipVal,
         total,
+        downPayment: paidAmount,
+        remainingBalance: Math.max(0, total - paidAmount),
         notes: notes || `Pesanan dari Toko Online (Order #${cleanOrderId})`,
         terms: "Pembayaran tagihan pesanan online.",
-        paidAt: status === "paid" ? new Date().toISOString() : undefined,
+        paidAt: status === "paid" ? now : undefined,
         paidMethod: status === "paid" ? "Online Payment Gateway" : undefined,
         whatsappStatus: "not_sent" as const,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        productionStage: existingInvoice?.productionStage || 0,
+        createdAt: existingInvoice?.createdAt || now,
+        updatedAt: now,
       };
 
       await saveInvoice(newInvoice);

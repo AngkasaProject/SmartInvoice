@@ -1,9 +1,7 @@
 /**
  * server/db.ts – Server-side database adapter for SmartInvoice
  *
- * Supports two modes:
- *   1. "sqlite"  → SQLite asli via bun:sqlite (data/smartinvoice.db)
- *   2. "supabase" → Supabase Cloud via @supabase/supabase-js
+ * Supports SQLite, Supabase, and Neon. Cloudflare D1 is handled in _worker.ts.
  *
  * Configuration is loaded centrally from server/config.ts
  */
@@ -11,14 +9,21 @@
 import { Database } from "bun:sqlite";
 import fs from "fs";
 import path from "path";
+import { neon } from "@neondatabase/serverless";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
-import { getDatabaseConfig } from "./config";
+import { DatabaseConfig, getDatabaseConfig } from "./config";
 
 // ── Data directory ──────────────────────────────────────────────────
 const DATA_DIR = path.resolve(process.cwd(), "data");
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
-const DB_PATH = path.join(DATA_DIR, "smartinvoice.db");
+const DB_PATH = path.resolve(
+  process.cwd(),
+  process.env.SQLITE_PATH || "./data/smartinvoice.db",
+);
+if (!fs.existsSync(path.dirname(DB_PATH))) {
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+}
 const db = new Database(DB_PATH, { create: true });
 
 // Optimasi standar: WAL untuk konkurensi baca/tulis, FK aktif
@@ -58,10 +63,20 @@ db.run(`
     whatsapp_sent_at TEXT,
     whatsapp_recipient TEXT,
     whatsapp_last_log TEXT,
+    production_stage INTEGER NOT NULL DEFAULT 0,
     created_at TEXT,
     updated_at TEXT
   )
 `);
+
+const invoiceColumns = db.query("PRAGMA table_info(invoices)").all() as {
+  name: string;
+}[];
+if (!invoiceColumns.some((column) => column.name === "production_stage")) {
+  db.run(
+    "ALTER TABLE invoices ADD COLUMN production_stage INTEGER NOT NULL DEFAULT 0",
+  );
+}
 
 db.run(
   `CREATE INDEX IF NOT EXISTS idx_invoices_number ON invoices(invoice_number)`,
@@ -89,14 +104,26 @@ db.run(`
   )
 `);
 
+db.run(`
+  CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash TEXT PRIMARY KEY,
+    expires_at TEXT NOT NULL
+  )
+`);
+db.run(`
+  CREATE TABLE IF NOT EXISTS app_config (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )
+`);
+
 // ══════════════════════════════════════════════════════════════════════
 // Supabase client (lazy-initialized, hanya dipakai bila ENV aktif)
 // ══════════════════════════════════════════════════════════════════════
-let _supabaseClient: SupabaseClient | null = null;
+const supabaseClients = new Map<string, SupabaseClient>();
 
 function getSupabase(): SupabaseClient {
-  if (_supabaseClient) return _supabaseClient;
-
   const cfg = getDatabaseConfig();
   const url = cfg.supabase?.url;
   const key = cfg.supabase?.anonKey;
@@ -107,9 +134,14 @@ function getSupabase(): SupabaseClient {
     );
   }
 
-  _supabaseClient = createClient(url, key);
+  const cacheKey = `${url}:${key}`;
+  const cached = supabaseClients.get(cacheKey);
+  if (cached) return cached;
+
+  const client = createClient(url, key);
+  supabaseClients.set(cacheKey, client);
   console.log(`[db] Supabase client created for ${url}`);
-  return _supabaseClient;
+  return client;
 }
 
 function isSupabaseActive(): boolean {
@@ -119,6 +151,46 @@ function isSupabaseActive(): boolean {
     Boolean(cfg.supabase?.url) &&
     Boolean(cfg.supabase?.anonKey)
   );
+}
+
+function isNeonActive(): boolean {
+  return (
+    getDatabaseConfig().activeDriver === "neon" &&
+    Boolean(getDatabaseConfig().neon.connectionString)
+  );
+}
+
+function assertSqliteActive(
+  driver: DatabaseConfig["activeDriver"] = getDatabaseConfig().activeDriver,
+): void {
+  const config = getDatabaseConfig();
+  if (driver === "sqlite") return;
+  if (driver === "d1") {
+    throw new Error("Cloudflare D1 hanya tersedia pada runtime Workers.");
+  }
+  if (driver === "neon" && !config.neon.connectionString) {
+    throw new Error("Connection string Neon belum dikonfigurasi.");
+  }
+  if (
+    driver === "supabase" &&
+    (!config.supabase.url || !config.supabase.anonKey)
+  ) {
+    throw new Error("URL dan Anon Key Supabase wajib dikonfigurasi.");
+  }
+  throw new Error(`Database driver '${driver}' tidak tersedia.`);
+}
+
+function getNeon() {
+  const connectionString = getDatabaseConfig().neon.connectionString;
+  if (!connectionString) {
+    throw new Error("Connection string Neon belum dikonfigurasi.");
+  }
+  return neon(connectionString);
+}
+
+function parseJsonValue<T>(value: unknown, fallback: T): T {
+  if (typeof value !== "string") return (value as T) ?? fallback;
+  return safeJsonParse(value, fallback);
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -163,6 +235,7 @@ function mapSqliteRowToApp(row: any): any {
     whatsappSentAt: row.whatsapp_sent_at,
     whatsappRecipient: row.whatsapp_recipient,
     whatsappLastLog: row.whatsapp_last_log,
+    productionStage: Number(row.production_stage) || 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -198,6 +271,7 @@ function mapSupabaseInvoiceToApp(row: any): any {
     whatsappSentAt: row.whatsapp_sent_at,
     whatsappRecipient: row.whatsapp_recipient,
     whatsappLastLog: row.whatsapp_last_log,
+    productionStage: Number(row.production_stage) || 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -233,6 +307,7 @@ function mapAppInvoiceToSupabase(inv: any): Record<string, any> {
     whatsapp_sent_at: inv.whatsappSentAt || null,
     whatsapp_recipient: inv.whatsappRecipient || null,
     whatsapp_last_log: inv.whatsappLastLog || null,
+    production_stage: Math.max(0, Math.floor(Number(inv.productionStage) || 0)),
     created_at: inv.createdAt || new Date().toISOString(),
     updated_at: inv.updatedAt || new Date().toISOString(),
   };
@@ -256,6 +331,13 @@ export async function getAllInvoices(): Promise<any[]> {
       throw err;
     }
   }
+  if (isNeonActive()) {
+    const rows = await getNeon().query(
+      "SELECT * FROM invoices ORDER BY created_at DESC",
+    );
+    return rows.map(mapSupabaseInvoiceToApp);
+  }
+  assertSqliteActive();
   const rows = db
     .query("SELECT * FROM invoices ORDER BY created_at DESC")
     .all() as any[];
@@ -272,12 +354,24 @@ export async function getInvoiceById(id: string): Promise<any> {
     if (error && error.code !== "PGRST116") throw error;
     return data ? mapSupabaseInvoiceToApp(data) : null;
   }
+  if (isNeonActive()) {
+    const rows = await getNeon().query(
+      "SELECT * FROM invoices WHERE id = $1 LIMIT 1",
+      [id],
+    );
+    return rows[0] ? mapSupabaseInvoiceToApp(rows[0]) : null;
+  }
+  assertSqliteActive();
   const row = db.query("SELECT * FROM invoices WHERE id = ?").get(id) as any;
   return row ? mapSqliteRowToApp(row) : null;
 }
 
-export async function saveInvoice(invoice: any): Promise<void> {
-  if (isSupabaseActive()) {
+export async function saveInvoice(
+  invoice: any,
+  targetDriver: DatabaseConfig["activeDriver"] = getDatabaseConfig()
+    .activeDriver,
+): Promise<void> {
+  if (targetDriver === "supabase") {
     try {
       const row = mapAppInvoiceToSupabase(invoice);
       const { error } = await getSupabase()
@@ -291,6 +385,29 @@ export async function saveInvoice(invoice: any): Promise<void> {
     }
   }
 
+  if (targetDriver === "neon") {
+    const row = mapAppInvoiceToSupabase(invoice);
+    const columns = Object.keys(row);
+    const jsonColumns = new Set(["client_data", "items_data"]);
+    const values = columns.map((column) =>
+      jsonColumns.has(column) ? JSON.stringify(row[column]) : row[column],
+    );
+    const placeholders = columns.map((column, index) =>
+      jsonColumns.has(column) ? `$${index + 1}::jsonb` : `$${index + 1}`,
+    );
+    const updates = columns
+      .filter((column) => column !== "id")
+      .map((column) => `${column} = EXCLUDED.${column}`);
+    await getNeon().query(
+      `INSERT INTO invoices (${columns.join(", ")})
+       VALUES (${placeholders.join(", ")})
+       ON CONFLICT (id) DO UPDATE SET ${updates.join(", ")}`,
+      values,
+    );
+    return;
+  }
+
+  assertSqliteActive(targetDriver);
   db.run(
     `INSERT INTO invoices (
       id, invoice_number, issue_date, due_date, status,
@@ -302,11 +419,11 @@ export async function saveInvoice(invoice: any): Promise<void> {
       down_payment, remaining_balance,
       paid_at, paid_method,
       whatsapp_status, whatsapp_sent_at, whatsapp_recipient, whatsapp_last_log,
-      created_at, updated_at
+      production_stage, created_at, updated_at
     ) VALUES (
       ?, ?, ?, ?, ?,
       ?, ?,
-      ?, ?, ?, ?,
+      ?, ?, ?, ?, ?,
       ?, ?, ?, ?,
       ?, ?, ?,
       ?, ?,
@@ -343,6 +460,7 @@ export async function saveInvoice(invoice: any): Promise<void> {
       whatsapp_sent_at = excluded.whatsapp_sent_at,
       whatsapp_recipient = excluded.whatsapp_recipient,
       whatsapp_last_log = excluded.whatsapp_last_log,
+      production_stage = excluded.production_stage,
       updated_at = excluded.updated_at`,
     [
       invoice.id,
@@ -373,10 +491,39 @@ export async function saveInvoice(invoice: any): Promise<void> {
       invoice.whatsappSentAt ?? null,
       invoice.whatsappRecipient ?? null,
       invoice.whatsappLastLog ?? null,
+      Math.max(0, Math.floor(Number(invoice.productionStage) || 0)),
       invoice.createdAt ?? new Date().toISOString(),
       invoice.updatedAt ?? new Date().toISOString(),
     ],
   );
+}
+
+export async function updateInvoiceProductionStage(
+  id: string,
+  productionStage: number,
+): Promise<void> {
+  if (isSupabaseActive()) {
+    const { error } = await getSupabase()
+      .from("invoices")
+      .update({
+        production_stage: productionStage,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", id);
+    if (error) throw error;
+    return;
+  }
+  if (isNeonActive()) {
+    await getNeon().query(
+      "UPDATE invoices SET production_stage = $1, updated_at = $2 WHERE id = $3",
+      [productionStage, new Date().toISOString(), id],
+    );
+    return;
+  }
+  assertSqliteActive();
+  db.query(
+    "UPDATE invoices SET production_stage = ?, updated_at = ? WHERE id = ?",
+  ).run(productionStage, new Date().toISOString(), id);
 }
 
 export async function deleteInvoice(id: string): Promise<void> {
@@ -393,6 +540,11 @@ export async function deleteInvoice(id: string): Promise<void> {
       throw err;
     }
   }
+  if (isNeonActive()) {
+    await getNeon().query("DELETE FROM invoices WHERE id = $1", [id]);
+    return;
+  }
+  assertSqliteActive();
   db.run("DELETE FROM invoices WHERE id = ?", [id]);
 }
 
@@ -418,6 +570,14 @@ export async function getSetting(
       throw err;
     }
   }
+  if (isNeonActive()) {
+    const rows = await getNeon().query(
+      "SELECT value FROM settings WHERE key = $1 LIMIT 1",
+      [key],
+    );
+    return rows[0] ? parseJsonValue(rows[0].value, defaultValue) : defaultValue;
+  }
+  assertSqliteActive();
   const row = db
     .query("SELECT value FROM settings WHERE key = ?")
     .get(key) as any;
@@ -425,8 +585,13 @@ export async function getSetting(
   return safeJsonParse(row.value, defaultValue);
 }
 
-export async function saveSetting(key: string, value: any): Promise<void> {
-  if (isSupabaseActive()) {
+export async function saveSetting(
+  key: string,
+  value: any,
+  targetDriver: DatabaseConfig["activeDriver"] = getDatabaseConfig()
+    .activeDriver,
+): Promise<void> {
+  if (targetDriver === "supabase") {
     try {
       const { error } = await getSupabase()
         .from("settings")
@@ -441,6 +606,18 @@ export async function saveSetting(key: string, value: any): Promise<void> {
       throw err;
     }
   }
+  if (targetDriver === "neon") {
+    await getNeon().query(
+      `INSERT INTO settings (key, value, updated_at)
+       VALUES ($1, $2::jsonb, $3)
+       ON CONFLICT (key) DO UPDATE SET
+         value = EXCLUDED.value,
+         updated_at = EXCLUDED.updated_at`,
+      [key, JSON.stringify(value ?? null), new Date().toISOString()],
+    );
+    return;
+  }
+  assertSqliteActive(targetDriver);
   db.run(
     `INSERT INTO settings (key, value, updated_at)
      VALUES (?, ?, ?)
@@ -456,24 +633,25 @@ export async function saveSetting(key: string, value: any): Promise<void> {
 // ══════════════════════════════════════════════════════════════════════
 
 export async function checkAdminExists(): Promise<boolean> {
-  if (isSupabaseActive()) {
-    const { count } = await getSupabase()
-      .from("users")
-      .select("*", { count: "exact", head: true });
-    return (count || 0) > 0;
-  }
   const row = db.query("SELECT COUNT(*) as c FROM users").get() as {
     c: number;
   };
-  return (row?.c || 0) > 0;
+  if ((row?.c || 0) > 0) return true;
+  if (isSupabaseActive()) {
+    const { count, error } = await getSupabase()
+      .from("users")
+      .select("*", { count: "exact", head: true });
+    if (error) throw error;
+    return (count || 0) > 0;
+  }
+  if (isNeonActive()) {
+    const rows = await getNeon().query("SELECT COUNT(*)::int AS c FROM users");
+    return Number(rows[0]?.c || 0) > 0;
+  }
+  return false;
 }
 
 export async function createAdminUser(user: any): Promise<void> {
-  if (isSupabaseActive()) {
-    const { error } = await getSupabase().from("users").insert(user);
-    if (error) throw error;
-    return;
-  }
   db.run(
     `INSERT INTO users (id, username, password_hash, role, created_at)
      VALUES (?, ?, ?, ?, ?)`,
@@ -488,17 +666,78 @@ export async function createAdminUser(user: any): Promise<void> {
 }
 
 export async function getAdminUser(username: string): Promise<any> {
+  const defaultUser = (
+    db.query("SELECT * FROM users WHERE username = ?").get(username) ?? null
+  );
+  if (defaultUser) return defaultUser;
   if (isSupabaseActive()) {
-    const { data } = await getSupabase()
+    const { data, error } = await getSupabase()
       .from("users")
       .select("*")
       .eq("username", username)
-      .single();
+      .maybeSingle();
+    if (error) throw error;
     return data;
   }
-  return (
-    db.query("SELECT * FROM users WHERE username = ?").get(username) ?? null
+  if (isNeonActive()) {
+    const rows = await getNeon().query(
+      "SELECT * FROM users WHERE username = $1 LIMIT 1",
+      [username],
+    );
+    return rows[0] ?? null;
+  }
+  return null;
+}
+
+export async function copyAdminUserToDefault(user: any): Promise<void> {
+  db.run(
+    `INSERT OR IGNORE INTO users (id, username, password_hash, role, created_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    [
+      user.id,
+      user.username,
+      user.password_hash,
+      user.role ?? "admin",
+      user.created_at ?? new Date().toISOString(),
+    ],
   );
+}
+
+async function hashSessionToken(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(token),
+  );
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+export async function createAuthSession(): Promise<string> {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const token = Array.from(bytes, (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+  const tokenHash = await hashSessionToken(token);
+  const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  db.run("DELETE FROM auth_sessions WHERE expires_at <= ?", [
+    new Date().toISOString(),
+  ]);
+  db.run(
+    "INSERT INTO auth_sessions (token_hash, expires_at) VALUES (?, ?)",
+    [tokenHash, expiresAt],
+  );
+  return token;
+}
+
+export async function isAuthSessionValid(token: string): Promise<boolean> {
+  const tokenHash = await hashSessionToken(token);
+  const row = db
+    .query(
+      "SELECT 1 AS valid FROM auth_sessions WHERE token_hash = ? AND expires_at > ?",
+    )
+    .get(tokenHash, new Date().toISOString());
+  return Boolean(row);
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -586,9 +825,36 @@ export async function testConnection(
     }
   }
 
+  if (driver === "neon") {
+    const connectionString =
+      credentials?.connectionString ||
+      getDatabaseConfig().neon.connectionString;
+    if (!connectionString) {
+      return {
+        success: false,
+        message: "Connection string Neon wajib diisi.",
+        latencyMs: Date.now() - start,
+      };
+    }
+    try {
+      await neon(connectionString).query("SELECT 1 AS connected");
+      return {
+        success: true,
+        message: `Berhasil terhubung ke Neon (${Date.now() - start}ms).`,
+        latencyMs: Date.now() - start,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        message: `Gagal terhubung ke Neon: ${err.message}`,
+        latencyMs: Date.now() - start,
+      };
+    }
+  }
+
   return {
     success: false,
-    message: "Driver MariaDB belum diimplementasikan di server ini.",
+    message: `Driver '${driver}' tidak tersedia di server Bun.`,
     latencyMs: Date.now() - start,
   };
 }
@@ -605,69 +871,66 @@ export async function migrateDataBetweenDrivers(
     };
   }
 
-  try {
-    if (fromDriver === "sqlite" && toDriver === "supabase") {
-      const sb = getSupabase();
-      const rows = db.query("SELECT * FROM invoices").all() as any[];
-      const settingsRows = db.query("SELECT * FROM settings").all() as any[];
-
-      let count = 0;
-      for (const row of rows) {
-        const appInv = mapSqliteRowToApp(row);
-        const sbRow = mapAppInvoiceToSupabase(appInv);
-        const { error } = await sb
-          .from("invoices")
-          .upsert(sbRow, { onConflict: "id" });
-        if (!error) count++;
-      }
-      for (const s of settingsRows) {
-        await sb.from("settings").upsert(
-          {
-            key: s.key,
-            value: safeJsonParse(s.value, null),
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: "key" },
-        );
-        count++;
-      }
-      return {
-        success: true,
-        count,
-        message: `Berhasil migrasi ${count} item ke Supabase.`,
-      };
-    }
-
-    if (fromDriver === "supabase" && toDriver === "sqlite") {
-      const sb = getSupabase();
-      let count = 0;
-
-      const { data: rows } = await sb.from("invoices").select("*");
-      if (rows) {
-        for (const r of rows) {
-          const appInv = mapSupabaseInvoiceToApp(r);
-          await saveInvoice(appInv);
-          count++;
-        }
-      }
-      const { data: settingsRows } = await sb.from("settings").select("*");
-      if (settingsRows) {
-        for (const s of settingsRows) {
-          await saveSetting(s.key, s.value);
-          count++;
-        }
-      }
-      return {
-        success: true,
-        count,
-        message: `Berhasil migrasi ${count} item ke SQLite.`,
-      };
-    }
-
+  const supportedDrivers = new Set(["sqlite", "supabase", "neon"]);
+  if (!supportedDrivers.has(fromDriver) || !supportedDrivers.has(toDriver)) {
     return {
       success: false,
       count: 0,
-      message: `Migrasi dari ${fromDriver} ke ${toDriver} belum didukung.`,
+      message: "Migrasi hanya tersedia untuk SQLite, Supabase, dan Neon pada server Bun.",
+    };
+  }
+
+  try {
+    let invoices: any[];
+    let settings: any[];
+
+    if (fromDriver === "sqlite") {
+      invoices = (db.query("SELECT * FROM invoices").all() as any[]).map(
+        mapSqliteRowToApp,
+      );
+      settings = (db.query("SELECT * FROM settings").all() as any[]).map(
+        (row) => ({
+          key: row.key,
+          value: safeJsonParse(row.value, null),
+        }),
+      );
+    } else if (fromDriver === "supabase") {
+      const sb = getSupabase();
+      const [invoiceResult, settingResult] = await Promise.all([
+        sb.from("invoices").select("*"),
+        sb.from("settings").select("*"),
+      ]);
+      if (invoiceResult.error) throw invoiceResult.error;
+      if (settingResult.error) throw settingResult.error;
+      invoices = (invoiceResult.data || []).map(mapSupabaseInvoiceToApp);
+      settings = settingResult.data || [];
+    } else {
+      const [invoiceRows, settingRows] = await Promise.all([
+        getNeon().query("SELECT * FROM invoices"),
+        getNeon().query("SELECT * FROM settings"),
+      ]);
+      invoices = invoiceRows.map(mapSupabaseInvoiceToApp);
+      settings = settingRows.map((row: any) => ({
+        key: row.key,
+        value: parseJsonValue(row.value, null),
+      }));
+    }
+
+    for (const invoice of invoices) {
+      await saveInvoice(invoice, toDriver as DatabaseConfig["activeDriver"]);
+    }
+    for (const setting of settings) {
+      await saveSetting(
+        setting.key,
+        setting.value,
+        toDriver as DatabaseConfig["activeDriver"],
+      );
+    }
+    const count = invoices.length + settings.length;
+    return {
+      success: true,
+      count,
+      message: `Berhasil migrasi ${count} data dari ${fromDriver} ke ${toDriver}.`,
     };
   } catch (err: any) {
     return {

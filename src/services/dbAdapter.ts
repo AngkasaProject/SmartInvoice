@@ -7,6 +7,9 @@ import {
   StoreApiConfig,
 } from "../types/invoice";
 import {
+  PortalConfig,
+} from "../types/portal";
+import {
   defaultBusinessProfile,
   defaultOpenWaConfig,
   defaultStoreApiConfig,
@@ -17,16 +20,22 @@ export const defaultDatabaseConfig: DatabaseConfig = {
   sqlite: {
     filePath: "./data/smartinvoice.db",
   },
-  mariadb: {
-    host: "localhost",
-    port: 3306,
-    user: "root",
-    password: "",
-    database: "smartinvoice",
-  },
+  d1: { binding: "DB" },
   supabase: {
     url: (import.meta as any).env?.VITE_SUPABASE_URL || "",
     anonKey: (import.meta as any).env?.VITE_SUPABASE_ANON_KEY || "",
+    configured: false,
+    storageBucket: "smartinvoice-assets",
+  },
+  neon: {
+    configured: false,
+    connectionString: "",
+    storageEndpoint: "",
+    storageRegion: "",
+    storageBucket: "smartinvoice-assets",
+    storageAccessKeyId: "",
+    storageSecretAccessKey: "",
+    storageConfigured: false,
   },
 };
 
@@ -34,10 +43,22 @@ export const defaultDatabaseConfig: DatabaseConfig = {
 export interface DbConfigResponse {
   config: DatabaseConfig;
   isEnvLocked: boolean;
+  canMigrate: boolean;
+  isWorkersRuntime?: boolean;
 }
 
 // In-memory cache for ultra-fast UI rendering
 let cachedDbConfig: DatabaseConfig = defaultDatabaseConfig;
+
+function databaseAuthHeaders(
+  includeContentType = false,
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (includeContentType) headers["Content-Type"] = "application/json";
+  const token = localStorage.getItem("smartinvoice_auth");
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
 
 // ==========================================
 // LOCALSTORAGE FALLBACK (Mode Anonim)
@@ -86,7 +107,9 @@ function saveLocalSetting<T>(key: string, value: T): void {
 
 export async function fetchDatabaseConfig(): Promise<DbConfigResponse> {
   try {
-    const res = await fetch("/api/db/config");
+    const res = await fetch("/api/db/config", {
+      headers: databaseAuthHeaders(),
+    });
     if (res.ok) {
       const data = await res.json();
       if (data.success && data.config) {
@@ -94,6 +117,8 @@ export async function fetchDatabaseConfig(): Promise<DbConfigResponse> {
         return {
           config: data.config,
           isEnvLocked: data.isEnvLocked || false,
+          canMigrate: data.canMigrate || false,
+          isWorkersRuntime: Boolean(data.isWorkersRuntime),
         };
       }
     }
@@ -103,6 +128,7 @@ export async function fetchDatabaseConfig(): Promise<DbConfigResponse> {
   return {
     config: cachedDbConfig,
     isEnvLocked: false,
+    canMigrate: false,
   };
 }
 
@@ -116,7 +142,7 @@ export async function saveDatabaseConfig(
   try {
     const res = await fetch("/api/db/config", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: databaseAuthHeaders(true),
       body: JSON.stringify(config),
     });
     const data = await res.json();
@@ -145,11 +171,30 @@ export async function testDatabaseConnection(
   try {
     const res = await fetch("/api/db/test", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: databaseAuthHeaders(true),
       body: JSON.stringify({ driver, credentials }),
     });
     const data = await res.json();
     return data;
+  } catch (err: any) {
+    return {
+      success: false,
+      message: `Tidak dapat menghubungi server: ${err.message}`,
+    };
+  }
+}
+
+export async function testObjectStorageConnection(
+  provider: "neon" | "supabase",
+  credentials: Record<string, string>,
+): Promise<{ success: boolean; message: string; latencyMs?: number }> {
+  try {
+    const res = await fetch("/api/storage/test", {
+      method: "POST",
+      headers: databaseAuthHeaders(true),
+      body: JSON.stringify({ provider, credentials }),
+    });
+    return await res.json();
   } catch (err: any) {
     return {
       success: false,
@@ -165,7 +210,7 @@ export async function migrateDatabase(
   try {
     const res = await fetch("/api/db/migrate", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: databaseAuthHeaders(true),
       body: JSON.stringify({ fromDriver, toDriver }),
     });
     const data = await res.json();
@@ -187,47 +232,53 @@ export async function migrateDatabase(
 // ==========================================
 
 export async function fetchAllInvoices(): Promise<Invoice[]> {
+  let res: Response;
   try {
-    const res = await fetch("/api/invoices");
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success && Array.isArray(data.invoices)) {
-        return data.invoices;
-      }
-    }
+    res = await fetch("/api/invoices");
   } catch (err) {
     console.warn("API offline, beralih ke LocalStorage", err);
+    return getLocalInvoices();
   }
-  // Fallback ke LocalStorage
-  return getLocalInvoices();
+  if (!res.ok) {
+    throw new Error(`Gagal memuat invoice dari database aktif (HTTP ${res.status}).`);
+  }
+  const data = await res.json();
+  if (data.success && Array.isArray(data.invoices)) return data.invoices;
+  throw new Error("Respons server tidak berisi daftar invoice yang valid.");
 }
 
 export async function saveInvoiceRecord(invoice: Invoice): Promise<void> {
+  let res: Response;
   try {
-    const res = await fetch("/api/invoices", {
+    res = await fetch("/api/invoices", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(invoice),
     });
-    if (res.ok) return; // Berhasil simpan ke server
   } catch (err) {
     console.warn("API offline, menyimpan ke LocalStorage", err);
+    saveLocalInvoice(invoice);
+    return;
   }
-  // Fallback ke LocalStorage
-  saveLocalInvoice(invoice);
+  if (!res.ok) {
+    throw new Error(`Gagal menyimpan invoice ke database aktif (HTTP ${res.status}).`);
+  }
 }
 
 export async function deleteInvoiceRecord(id: string): Promise<void> {
+  let res: Response;
   try {
-    const res = await fetch(`/api/invoices/${encodeURIComponent(id)}`, {
+    res = await fetch(`/api/invoices/${encodeURIComponent(id)}`, {
       method: "DELETE",
     });
-    if (res.ok) return;
   } catch (err) {
     console.warn("API offline, menghapus dari LocalStorage", err);
+    deleteLocalInvoice(id);
+    return;
   }
-  // Fallback ke LocalStorage
-  deleteLocalInvoice(id);
+  if (!res.ok) {
+    throw new Error(`Gagal menghapus invoice dari database aktif (HTTP ${res.status}).`);
+  }
 }
 
 // ==========================================
@@ -238,37 +289,42 @@ export async function fetchSetting<T>(
   key: string,
   defaultValue: T,
 ): Promise<T> {
+  let res: Response;
   try {
-    const res = await fetch(`/api/settings/${encodeURIComponent(key)}`);
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success && data.value !== null && data.value !== undefined) {
-        return data.value as T;
-      }
-    }
+    res = await fetch(`/api/settings/${encodeURIComponent(key)}`, {
+      headers: databaseAuthHeaders(),
+    });
   } catch (err) {
     console.warn(`API offline, mengambil ${key} dari LocalStorage`, err);
+    return getLocalSetting<T>(key, defaultValue);
   }
-  // Fallback ke LocalStorage
-  return getLocalSetting<T>(key, defaultValue);
+  if (!res.ok) {
+    throw new Error(`Gagal memuat pengaturan ${key} dari database aktif (HTTP ${res.status}).`);
+  }
+  const data = await res.json();
+  if (data.success) return (data.value ?? defaultValue) as T;
+  throw new Error(`Server gagal memuat pengaturan ${key}.`);
 }
 
 export async function saveSettingRecord<T>(
   key: string,
   value: T,
 ): Promise<void> {
+  let res: Response;
   try {
-    const res = await fetch(`/api/settings/${encodeURIComponent(key)}`, {
+    res = await fetch(`/api/settings/${encodeURIComponent(key)}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: databaseAuthHeaders(true),
       body: JSON.stringify({ value }),
     });
-    if (res.ok) return;
   } catch (err) {
     console.warn(`API offline, menyimpan ${key} ke LocalStorage`, err);
+    saveLocalSetting<T>(key, value);
+    return;
   }
-  // Fallback ke LocalStorage
-  saveLocalSetting<T>(key, value);
+  if (!res.ok) {
+    throw new Error(`Gagal menyimpan pengaturan ${key} ke database aktif (HTTP ${res.status}).`);
+  }
 }
 
 // Convenience wrappers for specific settings
@@ -283,6 +339,63 @@ export async function saveBusinessProfile(
   profile: BusinessProfile,
 ): Promise<void> {
   return saveSettingRecord<BusinessProfile>("business_profile", profile);
+}
+
+export async function fetchPortalConfig(): Promise<PortalConfig> {
+  const response = await fetch("/api/portal/config");
+  const data = await response.json();
+  if (!response.ok || !data.success || !data.portal) {
+    throw new Error(data.message || "Gagal memuat pengaturan portal.");
+  }
+  return data.portal as PortalConfig;
+}
+
+export async function savePortalConfig(
+  config: PortalConfig,
+): Promise<PortalConfig> {
+  const response = await fetch("/api/portal/config", {
+    method: "POST",
+    headers: databaseAuthHeaders(true),
+    body: JSON.stringify(config),
+  });
+  const data = await response.json();
+  if (!response.ok || !data.success || !data.portal) {
+    throw new Error(data.message || "Gagal menyimpan pengaturan portal.");
+  }
+  return data.portal as PortalConfig;
+}
+
+export async function updateProductionStage(
+  invoiceId: string,
+  stage: number,
+): Promise<void> {
+  const response = await fetch(
+    `/api/portal/orders/${encodeURIComponent(invoiceId)}/stage`,
+    {
+      method: "PATCH",
+      headers: databaseAuthHeaders(true),
+      body: JSON.stringify({ stage }),
+    },
+  );
+  const data = await response.json();
+  if (!response.ok || !data.success) {
+    throw new Error(data.message || "Gagal memperbarui tahap pesanan.");
+  }
+}
+
+export async function lookupPublicOrders(
+  lookup: string,
+): Promise<import("../types/portal").PublicOrderProgress[]> {
+  const response = await fetch("/api/public/orders/lookup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ lookup }),
+  });
+  const data = await response.json();
+  if (!response.ok || !data.success || !Array.isArray(data.orders)) {
+    throw new Error(data.message || "Gagal mencari pesanan.");
+  }
+  return data.orders;
 }
 
 export async function fetchOpenWaConfig(): Promise<WhatsAppConfig> {
@@ -346,9 +459,13 @@ CREATE TABLE IF NOT EXISTS invoices (
     whatsapp_sent_at TIMESTAMPTZ,
     whatsapp_recipient TEXT,
     whatsapp_last_log TEXT,
+    production_stage INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE invoices
+  ADD COLUMN IF NOT EXISTS production_stage INTEGER NOT NULL DEFAULT 0;
 
 -- Index pencarian cepat
 CREATE INDEX IF NOT EXISTS idx_invoices_number ON invoices(invoice_number);

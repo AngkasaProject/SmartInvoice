@@ -1,3 +1,5 @@
+import type { PortalConfig } from "./portal";
+
 export type InvoiceStatus =
   | "draft"
   | "unpaid"
@@ -152,8 +154,20 @@ export interface Invoice {
   whatsappSentAt?: string;
   whatsappRecipient?: string;
   whatsappLastLog?: string;
+  productionStage?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface InvoiceBackup {
+  version?: string;
+  appName?: string;
+  exportedAt?: string;
+  business: BusinessProfile;
+  config: WhatsAppConfig;
+  storeConfig?: StoreApiConfig | null;
+  portalConfig?: PortalConfig;
+  invoices: Invoice[];
 }
 
 // ==========================================
@@ -173,19 +187,13 @@ export interface DashboardStats {
 // ==========================================
 // 10. KONFIGURASI DATABASE
 // ==========================================
-export type DatabaseDriver = "sqlite" | "mariadb" | "supabase";
-
-export interface MariaDbCredentials {
-  host: string;
-  port: number;
-  user: string;
-  password?: string;
-  database: string;
-}
+export type DatabaseDriver = "sqlite" | "d1" | "supabase" | "neon";
 
 export interface SupabaseCredentials {
   url: string;
   anonKey: string;
+  configured?: boolean;
+  storageBucket?: string;
 }
 
 export interface DatabaseConfig {
@@ -193,6 +201,18 @@ export interface DatabaseConfig {
   sqlite: {
     filePath: string;
   };
-  mariadb: MariaDbCredentials;
+  d1: {
+    binding: string;
+  };
   supabase: SupabaseCredentials;
+  neon: {
+    configured: boolean;
+    connectionString?: string;
+    storageEndpoint?: string;
+    storageRegion?: string;
+    storageBucket?: string;
+    storageAccessKeyId?: string;
+    storageSecretAccessKey?: string;
+    storageConfigured?: boolean;
+  };
 }
